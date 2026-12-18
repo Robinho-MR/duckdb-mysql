@@ -310,6 +310,7 @@ void MySQLTransaction::ClearCache() {
 	// the entries stay alive until the transaction ends: DuckDB may still use them
 	schemas_loaded = false;
 	schema_names.clear();
+	database.InvalidateSchemaNames();
 	tables.clear();
 	tables_listed.clear();
 	indexes.clear();
@@ -325,6 +326,11 @@ const std::vector<std::string> &MySQLTransaction::GetSchemaNames(Context &contex
 	if (schemas_loaded) {
 		return schema_names;
 	}
+	if (database.GetCachedSchemaNames(schema_names)) {
+		schemas_loaded = true;
+		return schema_names;
+	}
+	auto generation = CatalogGeneration();
 	std::string query = "SELECT schema_name FROM information_schema.schemata";
 	auto &filter = database.GetSchemaFilter();
 	if (!filter.empty()) {
@@ -340,6 +346,7 @@ const std::vector<std::string> &MySQLTransaction::GetSchemaNames(Context &contex
 		schema_names.push_back(result->GetString(0));
 	}
 	schemas_loaded = true;
+	database.SetCachedSchemaNames(generation, schema_names);
 	return schema_names;
 }
 
@@ -996,15 +1003,6 @@ std::string MySQLLiteral(const Value &value) {
 
 namespace {
 
-void CheckRowCount(const MySQLTableInfo &info, const char *operation, int64_t affected_rows, idx_t row_count) {
-	if (affected_rows < 0 || static_cast<idx_t>(affected_rows) <= row_count) {
-		return;
-	}
-	ThrowError(ErrorCode::TRANSACTION, std::string(operation) + " of the MySQL table \"" + info.schema + "\".\"" +
-	                                       info.name + "\" changed " + std::to_string(affected_rows) + " rows, while " +
-	                                       std::to_string(row_count) + " rows were selected for the statement");
-}
-
 class MySQLInsert final : public VirtualTableModification {
 public:
 	MySQLInsert(MySQLTable &table, std::vector<idx_t> columns) : table(table), columns(std::move(columns)) {
@@ -1083,103 +1081,6 @@ private:
 	std::string values;
 };
 
-//! The condition that selects the row of a primary key
-std::string KeyCondition(const MySQLTableInfo &info, const std::vector<Vector> &keys, idx_t row) {
-	std::string condition;
-	for (idx_t k = 0; k < keys.size(); k++) {
-		auto value = keys[k].GetValue(row);
-		auto &name = info.columns[info.primary_key[k]].name;
-		condition += (k > 0 ? " AND " : "") + mysqlutil::WriteIdentifier(name) +
-		             (value.IsNull() ? " IS NULL" : " = " + MySQLLiteral(value));
-	}
-	return condition;
-}
-
-class MySQLUpdate final : public VirtualTableModification {
-public:
-	MySQLUpdate(MySQLTable &table, std::vector<idx_t> columns) : table(table), columns(std::move(columns)) {
-	}
-
-	void Sink(SinkInput &input) override {
-		auto &context = input.GetContext();
-		auto &transaction = input.GetTransaction().Cast<MySQLTransaction>();
-		auto chunk = input.GetChunk();
-		auto count = chunk.GetRowCount();
-		auto &info = table.GetInfo();
-		std::vector<Vector> keys;
-		for (idx_t k = 0; k < info.primary_key.size(); k++) {
-			keys.push_back(chunk.GetVector(columns.size() + k));
-		}
-		for (idx_t r = 0; r < count; r++) {
-			std::string sql = "UPDATE " + QualifiedName(info.schema, info.name) + " SET ";
-			for (idx_t c = 0; c < columns.size(); c++) {
-				auto value = chunk.GetVector(c).GetValue(r);
-				sql += (c > 0 ? ", " : "") + mysqlutil::WriteIdentifier(info.columns[columns[c]].name) + " = " +
-				       MySQLLiteral(value);
-			}
-			sql += " WHERE " + KeyCondition(info, keys, r);
-			MySQLConnection *con;
-			auto guard = transaction.LockConnection(&context, con);
-			con->Execute(&context, sql);
-			CheckRowCount(info, "UPDATE", static_cast<int64_t>(mysql_affected_rows(con->Get())), 1);
-		}
-	}
-
-private:
-	MySQLTable &table;
-	std::vector<idx_t> columns;
-};
-
-class MySQLDelete final : public VirtualTableModification {
-public:
-	explicit MySQLDelete(MySQLTable &table) : table(table) {
-	}
-
-	void Sink(SinkInput &input) override {
-		auto &context = input.GetContext();
-		auto &transaction = input.GetTransaction().Cast<MySQLTransaction>();
-		auto chunk = input.GetChunk();
-		auto count = chunk.GetRowCount();
-		auto &info = table.GetInfo();
-		std::vector<Vector> keys;
-		for (idx_t k = 0; k < info.primary_key.size(); k++) {
-			keys.push_back(chunk.GetVector(k));
-		}
-		for (idx_t r = 0; r < count; r++) {
-			if (!conditions.empty()) {
-				conditions += " OR ";
-			}
-			conditions += "(" + KeyCondition(info, keys, r) + ")";
-			batch_count++;
-			if (conditions.size() > 4000) {
-				Flush(context, transaction);
-			}
-		}
-	}
-
-	void Finalize(FinalizeInput &input) override {
-		Flush(input.GetContext(), input.GetTransaction().Cast<MySQLTransaction>());
-	}
-
-private:
-	void Flush(Context &context, MySQLTransaction &transaction) {
-		if (conditions.empty()) {
-			return;
-		}
-		auto &info = table.GetInfo();
-		MySQLConnection *con;
-		auto guard = transaction.LockConnection(&context, con);
-		con->Execute(&context, "DELETE FROM " + QualifiedName(info.schema, info.name) + " WHERE " + conditions);
-		CheckRowCount(info, "DELETE", static_cast<int64_t>(mysql_affected_rows(con->Get())), batch_count);
-		conditions.clear();
-		batch_count = 0;
-	}
-
-	MySQLTable &table;
-	std::string conditions;
-	idx_t batch_count = 0;
-};
-
 } // namespace
 
 std::unique_ptr<VirtualTableModification> MySQLTable::BeginModification(ModifyBeginInput &input) {
@@ -1194,21 +1095,11 @@ std::unique_ptr<VirtualTableModification> MySQLTable::BeginModification(ModifyBe
 		}
 		return std::make_unique<MySQLInsert>(*this, std::move(columns));
 	case Modification::UPDATE_ROWS:
-		if (table_info.primary_key.empty()) {
-			ThrowError(ErrorCode::BINDER, "UPDATE syntax not supported");
-		}
-		if (input.IsReturning()) {
-			ThrowError(ErrorCode::BINDER, "RETURNING clause not yet supported for updates of a MySQL table");
-		}
-		return std::make_unique<MySQLUpdate>(*this, std::move(columns));
+		// like the original extension, an UPDATE runs in MySQL as one statement, or not at all: this is one DuckDB
+		// computes itself, e.g. with a table of another database
+		ThrowError(ErrorCode::BINDER, "UPDATE syntax not supported");
 	case Modification::DELETE_ROWS:
-		if (table_info.primary_key.empty()) {
-			ThrowError(ErrorCode::BINDER, "DELETE syntax not supported");
-		}
-		if (input.IsReturning()) {
-			ThrowError(ErrorCode::BINDER, "RETURNING clause not yet supported for deletion of a MySQL table");
-		}
-		return std::make_unique<MySQLDelete>(*this);
+		ThrowError(ErrorCode::BINDER, "DELETE syntax not supported");
 	default:
 		ThrowError(ErrorCode::NOT_IMPLEMENTED, "Unsupported modification of a MySQL table");
 	}
@@ -1433,6 +1324,38 @@ struct MySQLConnectState final : public ContextState {
 	std::mutex lock;
 	std::map<std::string, Session> sessions;
 
+	//! A session ends with DISCONNECT, a CONNECT to another database or the DETACH of its database: its connection
+	//! goes back to the pool, which resets it (temporary tables, variables, an open transaction)
+	void OnQueryEnd(Context &context, std::optional<std::string_view>) override {
+		std::vector<MySQLPooledConnection> ended;
+		try {
+			std::lock_guard<std::mutex> guard(lock);
+			if (sessions.empty()) {
+				return;
+			}
+			// needs no transaction: the query's transaction has ended
+			auto connected = VirtualCatalog::FindConnectedDatabase(context, MYSQL_CATALOG_TYPE);
+			auto database = connected ? &connected->Cast<MySQLDatabase>() : nullptr;
+			for (auto entry = sessions.begin(); entry != sessions.end();) {
+				auto pool = entry->second.pool.lock();
+				if (pool && database && database->GetName() == entry->first && database->GetPoolPtr() == pool) {
+					++entry;
+					continue;
+				}
+				if (pool) {
+					try {
+						ended.push_back(pool->UnpinConnection(entry->second.connection_id));
+					} catch (...) {
+						// the connection was closed already
+					}
+				}
+				entry = sessions.erase(entry);
+			}
+		} catch (...) {
+			// checked again when the next query ends
+		}
+	}
+
 	~MySQLConnectState() override {
 		for (auto &session : sessions) {
 			auto pool = session.second.pool.lock();
@@ -1525,14 +1448,35 @@ void MySQLDatabase::PushdownQuery(QueryPushdownInput &input) {
 		if (!remote_pushdown) {
 			return;
 		}
-		auto collation = StringSetting(context, "default_collation");
-		if (collation && !collation->empty()) {
+		if (DefaultCollationScope(context) == CollationScope::GLOBAL) {
 			// DuckDB compares strings with the default collation, while MySQL compares them by their bytes here
 			return;
 		}
+		CheckSessionCollation(context);
 	}
 	add_common(sql);
 	input.AddNamedArgument("modifies_database", Value::Create(factory, modifies));
+}
+
+bool MySQLDatabase::GetCachedSchemaNames(std::vector<std::string> &result) {
+	std::lock_guard<std::mutex> guard(schema_names_lock);
+	if (!schema_names_cached || schema_names_generation != CatalogGeneration()) {
+		return false;
+	}
+	result = schema_names;
+	return true;
+}
+
+void MySQLDatabase::SetCachedSchemaNames(uint64_t generation, const std::vector<std::string> &names) {
+	std::lock_guard<std::mutex> guard(schema_names_lock);
+	schema_names_cached = true;
+	schema_names_generation = generation;
+	schema_names = names;
+}
+
+void MySQLDatabase::InvalidateSchemaNames() {
+	std::lock_guard<std::mutex> guard(schema_names_lock);
+	schema_names_cached = false;
 }
 
 MySQLDatabase *MySQLDatabase::Find(Context &context, const std::string &database_name) {

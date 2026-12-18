@@ -1160,6 +1160,26 @@ private:
 		return text.size() == 19 || (text[19] == '.' && text.size() > 20 && text.size() <= 26);
 	}
 
+	//! MySQL has no literals with a time zone: like the original extension, a TIMESTAMP WITH TIME ZONE literal is
+	//! written as the timestamp in DuckDB's session time zone, as DuckDB casts it to compare it with or assign it to a
+	//! DATETIME or TIMESTAMP column
+	Written WriteTimestampTzLiteral(const std::string &text) {
+		auto &factory = context.GetFactory();
+		std::string local;
+		try {
+			auto value = Value::Create(factory, varchar_t(text))
+			                 .Cast(factory, factory.CreateType(LogicalTypeId::TIMESTAMP_TZ))
+			                 .Cast(factory, factory.CreateType(LogicalTypeId::TIMESTAMP));
+			local = value.ToText();
+		} catch (std::exception &) {
+			Decline("a TIMESTAMP WITH TIME ZONE literal DuckDB cannot convert");
+		}
+		if (!IsTimestamp(local)) {
+			Decline("a TIMESTAMP WITH TIME ZONE literal out of the range of MySQL");
+		}
+		return {"TIMESTAMP " + mysqlutil::WriteLiteral(local), TypeClass::TIMESTAMP};
+	}
+
 	Written WriteCast(const JSONValue &expr, Scope scope) {
 		auto child = expr.Get("child");
 		auto try_cast = expr.Get("try_cast");
@@ -1187,6 +1207,9 @@ private:
 				}
 				if (target == "TIMESTAMP" && IsTimestamp(text)) {
 					return {"TIMESTAMP " + mysqlutil::WriteLiteral(text), TypeClass::TIMESTAMP};
+				}
+				if (target == "TIMESTAMPTZ" || target == "TIMESTAMP_TZ" || target == "TIMESTAMP WITH TIME ZONE") {
+					return WriteTimestampTzLiteral(text);
 				}
 				if (target == "TIME" && modification && text.find('\0') == std::string::npos) {
 					return {"TIME " + mysqlutil::WriteLiteral(text), TypeClass::OTHER};
@@ -1703,28 +1726,23 @@ bool TranslatePushdownQuery(Context &context, MySQLTransaction &transaction, std
 		}
 		PushdownWriter writer(context, transaction, true);
 		try {
-			auto collation = StringSetting(context, "default_collation");
-			if (collation && !collation->empty()) {
+			if (DefaultCollationScope(context) == CollationScope::GLOBAL) {
 				// DuckDB compares strings with the default collation, while MySQL compares them by their bytes here
 				Decline("a default collation");
 			}
 			sql = is_delete ? writer.WriteDelete(node) : writer.WriteUpdate(node);
-			return true;
 		} catch (NotPushable &ex) {
-			reason = ex.reason;
-		}
-		// DuckDB runs it, finding the rows by the primary key: a table without one cannot be changed that way
-		auto table = node.Get("table");
-		auto schema = table ? table->GetString("schema_name") : std::string();
-		if (schema.empty() || schema == "main") {
-			schema = transaction.GetDatabase().GetDefaultSchema();
-		}
-		auto entry =
-		    table ? transaction.FindTableForPushdown(context, schema, table->GetString("table_name")) : nullptr;
-		if (!entry || entry->GetInfo().primary_key.empty()) {
+			// like the original extension, an UPDATE or DELETE that MySQL cannot run as one statement is refused:
+			// DuckDB would read the rows and write them back by key, which is not what MySQL's own statement does
+			// under concurrent writes, and finds no row whose key it cannot read back exactly
+			if (DebugPrintQueries()) {
+				fprintf(stdout, "Remote pushdown: refusing the modification, %s\n", ex.reason.c_str());
+				fflush(stdout);
+			}
 			ThrowError(ErrorCode::BINDER, error);
 		}
-		return false;
+		CheckSessionCollation(context);
+		return true;
 	}
 	if (type != "SELECT_NODE" && type != "SET_OPERATION_NODE") {
 		reason = "a query of type " + type;

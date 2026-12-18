@@ -220,6 +220,25 @@ std::optional<std::string> StringSetting(Context &context, const char *name) {
 	return value->ToText();
 }
 
+CollationScope DefaultCollationScope(Context &context) {
+	auto option = context.GetConfig().TryGetOption("default_collation");
+	if (!option || option->value.IsNull() || option->value.ToText().empty()) {
+		return CollationScope::NONE;
+	}
+	return option->scope == SettingScope::SESSION ? CollationScope::SESSION : CollationScope::GLOBAL;
+}
+
+void CheckSessionCollation(Context &context) {
+	if (DefaultCollationScope(context) != CollationScope::SESSION) {
+		return;
+	}
+	ThrowError(ErrorCode::BINDER,
+	           "The query cannot be executed in MySQL when the default_collation setting is set only "
+	           "in the session, set it globally (SET GLOBAL default_collation = ...) to execute "
+	           "the query in DuckDB, or ATTACH the database with mysql_enable_remote_pushdown "
+	           "disabled");
+}
+
 static std::atomic<bool> debug_print_queries {false};
 
 bool DebugPrintQueries() {

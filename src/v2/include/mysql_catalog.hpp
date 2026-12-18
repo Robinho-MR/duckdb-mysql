@@ -208,6 +208,11 @@ public:
 	std::shared_ptr<MySQLConnectionPool> GetPoolPtr() {
 		return pool;
 	}
+	//! The schema names read by an earlier transaction, while the catalog generation did not change: like the
+	//! original extension, a transaction looking up a name needs no connection for the list of schemas
+	bool GetCachedSchemaNames(std::vector<std::string> &result);
+	void SetCachedSchemaNames(uint64_t generation, const std::vector<std::string> &names);
+	void InvalidateSchemaNames();
 
 	//! The transaction the connection of the context runs on the attached MySQL database of that name
 	static MySQLTransaction &GetTransaction(Context &context, const std::string &database_name, bool modifies);
@@ -230,6 +235,10 @@ private:
 	MySQLVersion version;
 	VirtualScanFunction scan_function;
 	std::shared_ptr<MySQLConnectionPool> pool;
+	std::mutex schema_names_lock;
+	bool schema_names_cached = false;
+	uint64_t schema_names_generation = 0;
+	std::vector<std::string> schema_names;
 };
 
 //! The scan function of the tables, and of mysql_query

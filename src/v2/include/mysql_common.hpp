@@ -81,6 +81,12 @@ std::optional<Value> GetSetting(Context &context, const char *name);
 bool BooleanSetting(Context &context, const char *name, bool default_value);
 std::optional<uint64_t> UnsignedSetting(Context &context, const char *name);
 std::optional<std::string> StringSetting(Context &context, const char *name);
+//! Where a non-empty default_collation is set: DuckDB then compares strings differently than MySQL does here
+enum class CollationScope : uint8_t { NONE, GLOBAL, SESSION };
+CollationScope DefaultCollationScope(Context &context);
+//! Fails a query or modification MySQL would run while default_collation is set only in the session, as the original
+//! extension did: the catalog decides at bind time from the global setting only
+void CheckSessionCollation(Context &context);
 
 //! mysql_debug_show_queries
 bool DebugPrintQueries();
