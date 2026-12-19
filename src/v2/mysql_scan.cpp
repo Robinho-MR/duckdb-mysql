@@ -98,6 +98,7 @@ void MySQLScanInitGlobal(TableFunction::InitGlobalInput &input) {
 		state.pinned = state.database->GetPool().UnpinConnection(bind.pinned_connection_id);
 	} else {
 		state.transaction = &MySQLDatabase::GetTransaction(context, bind.database_name, false);
+		state.transaction->RegisterScan(context, &bind, false);
 	}
 	if (!bind.table_name.empty()) {
 		BuildScanQuery(bind, input, state);
@@ -749,6 +750,7 @@ void MySQLQueryInitGlobal(TableFunction::InitGlobalInput &input) {
 		state.pinned = state.database->GetPool().UnpinConnection(bind.pinned_connection_id);
 	} else {
 		state.transaction = &MySQLDatabase::GetTransaction(context, bind.database_name, false);
+		state.transaction->RegisterScan(context, &bind, bind.stream_results.value_or(false));
 	}
 	state.query = bind.sql;
 	input.SetMaxThreads(1);

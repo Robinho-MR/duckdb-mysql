@@ -14,6 +14,8 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 
 namespace mysql_scanner {
 
@@ -62,6 +64,8 @@ public:
 	//! Runs a query: its rows are streamed until the connection is needed for another statement
 	std::unique_ptr<MySQLResult> Query(Context &context, const std::string &query,
 	                                   const std::vector<Value> &params = {});
+	//! Counts the scans a query starts on the transaction: a scan that must stream has to be the only one
+	void RegisterScan(Context &context, const void *scan, bool requires_streaming);
 	//! The type config the transaction reads values with
 	const MySQLTypeConfig &GetTypeConfig() const {
 		return type_config;
@@ -108,6 +112,12 @@ private:
 	MySQLResult *active_stream = nullptr;
 	//! Statements of finished results, closed when no result streams: closing one sends a command to the server
 	std::vector<MYSQL_STMT *> deferred_statements;
+
+	std::mutex scan_lock;
+	//! The query whose scans are counted
+	std::optional<idx_t> scan_query_id;
+	std::set<const void *> query_scans;
+	bool query_requires_streaming = false;
 
 	std::recursive_mutex cache_lock;
 	uint64_t cache_generation;

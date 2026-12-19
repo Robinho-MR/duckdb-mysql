@@ -234,6 +234,29 @@ uint64_t MySQLTransaction::GetConnectionId() {
 	return connection ? connection.Id() : 0;
 }
 
+void MySQLTransaction::RegisterScan(Context &context, const void *scan, bool requires_streaming) {
+	auto query_id = context.GetQueryId();
+	if (!query_id) {
+		return;
+	}
+	std::lock_guard<std::mutex> guard(scan_lock);
+	if (scan_query_id != query_id) {
+		scan_query_id = query_id;
+		query_scans.clear();
+		query_requires_streaming = false;
+	}
+	query_scans.insert(scan);
+	query_requires_streaming = query_requires_streaming || requires_streaming;
+	if (query_requires_streaming && query_scans.size() > 1) {
+		ThrowError(
+		    ErrorCode::BINDER,
+		    "Query result streaming requested in the 'mysql_query' function parameter cannot be performed due to "
+		    "multiple MySQL scans in the query."
+		    "If streaming is required, consider using a separate attached catalog for each 'mysql_query' call - "
+		    "will run on a separate connection without transcactional guarantees");
+	}
+}
+
 void MySQLTransaction::Execute(Context *context, const std::string &query) {
 	MySQLConnection *con;
 	auto guard = LockConnection(context, con);
