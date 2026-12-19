@@ -1,0 +1,95 @@
+# name: test/sql/attach_update_refused.test
+# description: UPDATE and DELETE run in MySQL as one statement or are refused, also on a table with a primary key
+# group: [sql]
+
+require mysql_scanner
+
+require icu
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s1 (TYPE MYSQL_SCANNER)
+
+statement ok
+CALL mysql_execute('s1', 'DROP TABLE IF EXISTS test_update_refused')
+
+statement ok
+CALL mysql_execute('s1', 'CREATE TABLE test_update_refused (id INT PRIMARY KEY, ts DATETIME NULL, v INT)')
+
+statement ok
+CALL mysql_execute('s1', 'INSERT INTO test_update_refused VALUES (1, NULL, 10), (2, NULL, 20), (3, ''2026-01-01 08:00:00'', 30)')
+
+statement ok
+CALL mysql_clear_cache();
+
+statement ok
+SET TimeZone='America/New_York'
+
+# TIMESTAMP WITH TIME ZONE literals are written as timestamps in the session time zone
+query I
+UPDATE s1.test_update_refused SET ts = TIMESTAMPTZ '2026-01-01 12:00:00+00' WHERE id = 1
+----
+1
+
+query II
+EXPLAIN UPDATE s1.test_update_refused SET ts = TIMESTAMPTZ '2026-01-01 12:00:00+00' WHERE id = 1
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query I
+UPDATE s1.test_update_refused SET v = v + 1 WHERE ts = TIMESTAMPTZ '2026-01-01 13:00:00+00'
+----
+1
+
+query III
+SELECT * FROM s1.test_update_refused ORDER BY id
+----
+1	2026-01-01 07:00:00	10
+2	NULL	20
+3	2026-01-01 08:00:00	31
+
+# a modification MySQL cannot run as one statement is refused, and changes nothing
+statement error
+UPDATE s1.test_update_refused SET ts = CAST(ts AS TIMESTAMPTZ) WHERE id = 1
+----
+UPDATE syntax not supported
+
+statement ok
+CREATE OR REPLACE TABLE local_keys (id INTEGER, v INTEGER)
+
+statement ok
+INSERT INTO local_keys VALUES (2, 200), (3, 300)
+
+statement error
+UPDATE s1.test_update_refused SET v = local_keys.v FROM local_keys WHERE s1.test_update_refused.id = local_keys.id
+----
+UPDATE syntax not supported
+
+statement error
+DELETE FROM s1.test_update_refused USING local_keys WHERE s1.test_update_refused.id = local_keys.id
+----
+DELETE syntax not supported
+
+statement error
+DELETE FROM s1.test_update_refused WHERE id IN (SELECT id FROM local_keys)
+----
+DELETE syntax not supported
+
+statement error
+UPDATE s1.test_update_refused SET v = 0 WHERE id IN (FROM mysql_query('s1', 'SELECT 2'))
+----
+UPDATE syntax not supported
+
+query III
+SELECT * FROM s1.test_update_refused ORDER BY id
+----
+1	2026-01-01 07:00:00	10
+2	NULL	20
+3	2026-01-01 08:00:00	31
+
+statement ok
+RESET TimeZone
+
+statement ok
+CALL mysql_execute('s1', 'DROP TABLE test_update_refused')
