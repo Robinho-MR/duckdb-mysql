@@ -525,8 +525,9 @@ private:
 
 	std::string WriteSetOperationNode(const JSONValue &node, std::vector<TypeClass> &types) {
 		auto setop_type = node.GetString("setop_type");
+		// the serializer omits setop_all when it holds its default, true
 		auto all_value = node.Get("setop_all");
-		bool all = all_value && all_value->boolean;
+		bool all = !all_value || all_value->boolean;
 		std::string op;
 		if (setop_type == "UNION") {
 			op = all ? " UNION ALL " : " UNION ";
