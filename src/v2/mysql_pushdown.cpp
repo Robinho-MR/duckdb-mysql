@@ -392,9 +392,17 @@ public:
 		if (!table) {
 			Decline("a DELETE without table");
 		}
-		auto &relation = AddModifiedTable(*table);
+		auto target = AddModifiedTable(*table).prefix;
 		auto condition = node.Get("condition");
-		std::string sql = "DELETE FROM " + relation.prefix;
+		std::string sql = "DELETE FROM " + target;
+		auto &using_clauses = node.GetItems("using_clauses");
+		if (!using_clauses.empty()) {
+			// MySQL's multi-table DELETE lists the deleted table among the tables it reads
+			sql += " USING " + target;
+			for (auto &clause : using_clauses) {
+				sql += ", " + WriteTableRef(clause);
+			}
+		}
 		if (condition) {
 			sql += " WHERE " + WriteCondition(*condition, Scope::WHERE);
 		}
@@ -1721,8 +1729,8 @@ bool TranslatePushdownQuery(Context &context, MySQLTransaction &transaction, std
 		modifies = true;
 		bool is_delete = type == "DELETE_QUERY_NODE";
 		const char *error = is_delete ? "DELETE syntax not supported" : "UPDATE syntax not supported";
-		// RETURNING and USING are not run in MySQL, like the original extension
-		if (!node.GetItems("returning_list").empty() || !node.GetItems("using_clauses").empty()) {
+		// RETURNING is not run in MySQL, like the original extension
+		if (!node.GetItems("returning_list").empty()) {
 			ThrowError(ErrorCode::BINDER, error);
 		}
 		PushdownWriter writer(context, transaction, true);
