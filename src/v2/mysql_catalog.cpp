@@ -487,11 +487,10 @@ VirtualCatalogEntry &MySQLTransaction::BuildEntry(Context &context, MySQLSchema 
 			// MySQL computes a generated column: an INSERT may name it, with NULL, as the original extension allows
 			info.SetColumnValue(i, VirtualTableInfo::ColumnValue::REMOTE_DEFAULT);
 		}
-		if (!column.comment.empty()) {
-			info.SetColumnComment(i, column.comment);
-		}
+		// MySQL reports a column without comment with an empty one, as the original extension shows it
+		info.SetColumnComment(i, column.comment);
 	}
-	if (!table_info.comment.empty() && !table_info.is_view) {
+	if (!table_info.is_view) {
 		info.SetComment(table_info.comment);
 	}
 	if (!table_info.primary_key.empty() && !table_info.is_view) {
