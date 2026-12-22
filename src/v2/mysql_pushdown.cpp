@@ -1207,6 +1207,10 @@ private:
 		if (target.empty()) {
 			Decline("a cast to a type with parameters");
 		}
+		if (target == "TIMESTAMP_US") {
+			// the name DuckDB writes for TIMESTAMP when it folds a constant
+			target = "TIMESTAMP";
+		}
 		if (child->GetString("class") == "CONSTANT") {
 			auto literal = child->Get("literal");
 			if (literal && literal->GetString("kind") == "STRING") {
