@@ -174,13 +174,13 @@ CALL mysql_execute('s', 'INSERT INTO p6_ts VALUES (1, ''2026-01-02 23:59:59''), 
 statement ok
 CALL mysql_clear_cache();
 
-query I
-SELECT id FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
+query II
+SELECT id, ts::DATE FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
 ----
-1
+1	2026-01-02
 
 query II
-explain SELECT id FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
+explain SELECT id, ts::DATE FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
 ----
 physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
 
