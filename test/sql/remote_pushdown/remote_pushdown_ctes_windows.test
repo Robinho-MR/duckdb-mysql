@@ -187,5 +187,82 @@ physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
 statement ok
 CALL mysql_execute('s', 'DROP TABLE p6_ts')
 
+# the pushed queries give the results of the same queries run in DuckDB
+query II
+explain WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort cte
+WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+
+query II
+explain WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort rcte
+WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+
+query II
+explain SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query IT nosort values
+SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+
+query II
+explain SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s.p6 ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query IIIII nosort window
+SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s.p6 ORDER BY i
+
+statement ok
+SET mysql_enable_remote_pushdown = FALSE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s_local (TYPE MYSQL_SCANNER)
+
+statement ok
+RESET mysql_enable_remote_pushdown
+
+query II
+explain WITH c AS (SELECT g, v FROM s_local.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort cte
+WITH c AS (SELECT g, v FROM s_local.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+
+query II
+explain WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s_local.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort rcte
+WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s_local.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+
+query II
+explain SELECT p6.i, v.col1 FROM s_local.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query IT nosort values
+SELECT p6.i, v.col1 FROM s_local.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+
+query II
+explain SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s_local.p6 ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query IIIII nosort window
+SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s_local.p6 ORDER BY i
+
+statement ok
+DETACH s_local
+
 statement ok
 DROP TABLE s.p6
