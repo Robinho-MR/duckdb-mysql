@@ -88,6 +88,50 @@ SELECT * FROM s1.test_update_refused ORDER BY id
 2	NULL	20
 3	2026-01-01 08:00:00	31
 
+# a table without primary key: modifications MySQL runs as one statement are pushed, the others refused before
+# anything is written, also with duplicate rows
+statement ok
+CALL mysql_execute('s1', 'DROP TABLE IF EXISTS test_keyless_refused')
+
+statement ok
+CALL mysql_execute('s1', 'CREATE TABLE test_keyless_refused (v INT, w INT)')
+
+statement ok
+CALL mysql_execute('s1', 'INSERT INTO test_keyless_refused VALUES (1, 1), (1, 1), (2, 2)')
+
+statement ok
+CALL mysql_clear_cache();
+
+query I
+UPDATE s1.test_keyless_refused SET w = 5 WHERE v = 2
+----
+1
+
+statement error
+UPDATE s1.test_keyless_refused SET w = local_keys.v FROM local_keys WHERE s1.test_keyless_refused.v = local_keys.id
+----
+UPDATE syntax not supported
+
+statement error
+UPDATE s1.test_keyless_refused SET w = 0 WHERE v IN (SELECT 1 FROM local_keys)
+----
+UPDATE syntax not supported
+
+statement error
+DELETE FROM s1.test_keyless_refused WHERE v IN (SELECT 1 FROM local_keys)
+----
+DELETE syntax not supported
+
+query II
+SELECT * FROM s1.test_keyless_refused ORDER BY ALL
+----
+1	1
+1	1
+2	5
+
+statement ok
+CALL mysql_execute('s1', 'DROP TABLE test_keyless_refused')
+
 statement ok
 RESET TimeZone
 

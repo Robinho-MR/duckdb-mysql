@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 
@@ -355,6 +356,15 @@ struct Written {
 	std::string sql;
 	TypeClass type;
 	bool aggregate = false;
+	bool window = false;
+};
+
+//! A column of a derived table (a subquery, a VALUES list or a CTE): the writer names the columns it writes c0, c1, ...
+struct DerivedColumn {
+	//! The name DuckDB refers to the column by, empty when it cannot be referred to
+	std::string name;
+	std::string sql_name;
+	TypeClass type;
 };
 
 struct Relation {
@@ -362,21 +372,52 @@ struct Relation {
 	std::string binding;
 	//! What its columns are qualified with in the SQL
 	std::string prefix;
+	//! The table, or null for a derived table
 	const MySQLTableInfo *info;
+	std::vector<DerivedColumn> derived;
+};
+
+//! A common table expression in scope
+struct CTEDefinition {
+	//! The name as the query defines it
+	std::string name;
+	std::vector<DerivedColumn> columns;
 };
 
 struct SelectItem {
 	Written written;
 	//! The alias the query gives the column, empty when it has none
 	std::string alias;
+	//! The name of the column of the result, empty when it cannot be referred to by name
+	std::string name;
 };
+
+//! The names of all CTEs a query defines anywhere, lower case
+void CollectCTENames(const JSONValue &value, std::set<std::string> &names) {
+	for (auto &member : value.members) {
+		if (member.first == "cte_map") {
+			for (auto &entry : member.second.GetItems("map")) {
+				names.insert(mysqlutil::Lower(entry.GetString("key")));
+			}
+		}
+		CollectCTENames(member.second, names);
+	}
+	for (auto &item : value.items) {
+		CollectCTENames(item, names);
+	}
+}
 
 class PushdownWriter {
 public:
 	PushdownWriter(Context &context, MySQLTransaction &transaction, bool modification = false)
 	    : context(context), transaction(transaction), version(transaction.GetDatabase().GetVersion()),
-	      type_config(transaction.GetTypeConfig()), collation(version.GetBinaryCollation()),
-	      modification(modification) {
+	      type_config(transaction.GetTypeConfig()), collation(version.GetBinaryCollation()), modification(modification),
+	      cte_names(std::make_shared<std::set<std::string>>()), derived_count(std::make_shared<idx_t>(0)) {
+	}
+
+	//! Collects the CTE names of the statement, before anything of it is written
+	void Prepare(const JSONValue &node) {
+		CollectCTENames(node, *cte_names);
 	}
 
 	std::string WriteQuery(const JSONValue &node) {
@@ -384,7 +425,7 @@ public:
 			Decline("a plain scan of a table, which the table scan reads with its filters");
 		}
 		std::vector<TypeClass> types;
-		return WriteQueryNode(node, types);
+		return WriteQueryNode(node, types, true);
 	}
 
 	std::string WriteDelete(const JSONValue &node) {
@@ -392,6 +433,7 @@ public:
 		if (!table) {
 			Decline("a DELETE without table");
 		}
+		CheckNoCTEs(node);
 		auto target = AddModifiedTable(*table).prefix;
 		auto condition = node.Get("condition");
 		std::string sql = "DELETE FROM " + target;
@@ -415,6 +457,7 @@ public:
 		if (!table || !set_info) {
 			Decline("an UPDATE without table");
 		}
+		CheckNoCTEs(node);
 		auto relation = AddModifiedTable(*table);
 		auto &columns = set_info->GetItems("columns");
 		auto &expressions = set_info->GetItems("expressions");
@@ -472,7 +515,8 @@ public:
 
 	//! Whether the query only reads columns of one table, which DuckDB's table scan does with filter pushdown
 	static bool IsPlainScan(const JSONValue &node) {
-		if (node.GetString("type") != "SELECT_NODE" || node.Get("group_expressions") || node.Get("having")) {
+		if (node.GetString("type") != "SELECT_NODE" || node.Get("group_expressions") || node.Get("having") ||
+		    HasCTEs(node)) {
 			return false;
 		}
 		auto from_table = node.Get("from_table");
@@ -494,6 +538,30 @@ public:
 	}
 
 private:
+	static bool HasCTEs(const JSONValue &node) {
+		auto cte_map = node.Get("cte_map");
+		return cte_map && !cte_map->GetItems("map").empty();
+	}
+
+	static void CheckNoCTEs(const JSONValue &node) {
+		if (HasCTEs(node)) {
+			Decline("common table expressions here");
+		}
+	}
+
+	//! A writer of a nested query: it sees the CTEs in scope, and none of the tables of this query
+	PushdownWriter Child() const {
+		PushdownWriter child(context, transaction);
+		child.cte_names = cte_names;
+		child.derived_count = derived_count;
+		child.ctes = ctes;
+		return child;
+	}
+
+	std::string NextDerivedName() {
+		return "__d" + std::to_string(++*derived_count);
+	}
+
 	static bool Assignable(TypeClass target, TypeClass value) {
 		if (value == TypeClass::NUL || target == value) {
 			return true;
@@ -516,19 +584,160 @@ private:
 	//===--------------------------------------------------------------------===//
 	// Query nodes
 	//===--------------------------------------------------------------------===//
-	std::string WriteQueryNode(const JSONValue &node, std::vector<TypeClass> &types) {
+	//! Writes a query whose columns are named c0, c1, ...; `names` receives the names DuckDB gives them
+	std::string WriteQueryNode(const JSONValue &node, std::vector<TypeClass> &types, bool allow_with) {
 		auto type = node.GetString("type");
-		auto cte_map = node.Get("cte_map");
-		if (cte_map && (!cte_map->items.empty() || !cte_map->members.empty())) {
-			Decline("common table expressions");
+		auto outer_ctes = ctes;
+		std::string with;
+		if (HasCTEs(node)) {
+			if (!allow_with) {
+				Decline("common table expressions here");
+			}
+			with = WriteWith(*node.Get("cte_map"));
 		}
+		std::string sql;
 		if (type == "SELECT_NODE") {
-			return WriteSelectNode(node, types);
+			sql = WriteSelectNode(node, types);
+		} else if (type == "SET_OPERATION_NODE") {
+			sql = WriteSetOperationNode(node, types);
+			if (!with.empty()) {
+				sql = "SELECT * FROM (" + sql + ") AS " + mysqlutil::WriteIdentifier(NextDerivedName());
+			}
+		} else {
+			Decline("a query of type " + type);
 		}
-		if (type == "SET_OPERATION_NODE") {
-			return WriteSetOperationNode(node, types);
+		ctes = std::move(outer_ctes);
+		return with + sql;
+	}
+
+	//! The WITH clause; the CTEs it defines are in scope afterwards
+	std::string WriteWith(const JSONValue &cte_map) {
+		if (!version.SupportsCTEs()) {
+			Decline("common table expressions on a server without them");
 		}
-		Decline("a query of type " + type);
+		bool recursive = false;
+		std::string definitions;
+		std::set<std::string> defined;
+		for (auto &entry : cte_map.GetItems("map")) {
+			auto name = entry.GetString("key");
+			auto value = entry.Get("value");
+			auto query = value ? value->Get("query_node") : nullptr;
+			if (!query || name.empty()) {
+				Decline("a common table expression without query");
+			}
+			// MySQL limits identifiers to 64 characters
+			if (name.size() > 64 || !defined.insert(mysqlutil::Lower(name)).second) {
+				Decline("the common table expression name " + name);
+			}
+			for (auto &member : value->members) {
+				if (member.first != "aliases" && member.first != "materialized" && member.first != "query_node") {
+					Decline("a common table expression with " + member.first);
+				}
+			}
+			auto materialized = value->GetString("materialized");
+			if (!materialized.empty() && materialized != "CTE_MATERIALIZE_DEFAULT") {
+				Decline("MATERIALIZED common table expressions");
+			}
+			std::vector<std::string> aliases;
+			for (auto &alias : value->GetItems("aliases")) {
+				if (alias.kind != JSONValue::Kind::STRING || alias.text.size() > 64) {
+					Decline("a common table expression column alias");
+				}
+				aliases.push_back(alias.text);
+			}
+			CTEDefinition definition;
+			definition.name = name;
+			std::string body;
+			bool recursive_definition = query->GetString("type") == "RECURSIVE_CTE_NODE";
+			if (recursive_definition) {
+				recursive = true;
+				body = WriteRecursiveCTE(*query, definition, aliases);
+			} else {
+				// a CTE does not see itself, but the ones defined before it
+				auto child = Child();
+				std::vector<TypeClass> types;
+				body = child.WriteQueryNode(*query, types, false);
+				SetDerivedColumns(definition.columns, child.result_names, types, aliases);
+			}
+			definitions += (definitions.empty() ? "" : ", ") + mysqlutil::WriteIdentifier(name) +
+			               (recursive_definition ? " " + body : " AS (" + body + ")");
+			ctes.push_back(std::move(definition));
+		}
+		return std::string("WITH ") + (recursive ? "RECURSIVE " : "") + definitions + " ";
+	}
+
+	//! A recursive CTE, `name (c0, ...) AS (anchor UNION [ALL] recursive term)`
+	std::string WriteRecursiveCTE(const JSONValue &node, CTEDefinition &definition,
+	                              const std::vector<std::string> &aliases) {
+		for (auto &member : node.members) {
+			if (member.first != "type" && member.first != "cte_name" && member.first != "union_all" &&
+			    member.first != "left" && member.first != "right" && member.first != "aliases") {
+				Decline("a recursive common table expression with " + member.first);
+			}
+		}
+		auto left = node.Get("left");
+		auto right = node.Get("right");
+		if (!left || !right || left->GetString("type") != "SELECT_NODE" || right->GetString("type") != "SELECT_NODE" ||
+		    !mysqlutil::CIEquals(node.GetString("cte_name"), definition.name)) {
+			Decline("a recursive common table expression of other queries than SELECTs");
+		}
+		auto union_all = node.Get("union_all");
+		bool all = union_all && union_all->boolean;
+		// the anchor decides the types of the columns, in MySQL as in DuckDB; MySQL keeps the length of strings and
+		// decimals of the anchor, so only types without one are written, and integers as BIGINT
+		auto anchor_writer = Child();
+		anchor_writer.signed_integer_items = true;
+		std::vector<TypeClass> types;
+		auto anchor = anchor_writer.WriteQueryNode(*left, types, false);
+		for (auto type : types) {
+			if (type != TypeClass::INTEGER && type != TypeClass::DOUBLE && type != TypeClass::DATE &&
+			    type != TypeClass::TIMESTAMP) {
+				Decline("a recursive common table expression of columns of other types than numbers or dates");
+			}
+		}
+		SetDerivedColumns(definition.columns, anchor_writer.result_names, types, aliases);
+		// only the recursive term sees the CTE
+		auto recursive_writer = Child();
+		recursive_writer.ctes.push_back(definition);
+		if (right->Get("group_expressions") || right->Get("having") || !right->GetItems("modifiers").empty()) {
+			Decline("a recursive term with GROUP BY, HAVING, DISTINCT, ORDER BY or LIMIT");
+		}
+		std::vector<TypeClass> recursive_types;
+		auto recursive = recursive_writer.WriteQueryNode(*right, recursive_types, false);
+		if (recursive_types.size() != types.size()) {
+			Decline("a recursive term of another number of columns");
+		}
+		for (idx_t i = 0; i < types.size(); i++) {
+			if (recursive_types[i] != types[i] && recursive_types[i] != TypeClass::NUL) {
+				Decline("a recursive term of other types than the anchor");
+			}
+		}
+		for (auto &item : recursive_writer.select_items) {
+			if (item.written.aggregate || item.written.window) {
+				Decline("an aggregate or window function in a recursive term");
+			}
+		}
+		std::string columns;
+		for (auto &column : definition.columns) {
+			columns += (columns.empty() ? "" : ", ") + mysqlutil::WriteIdentifier(column.sql_name);
+		}
+		return "(" + columns + ") AS (" + anchor + (all ? " UNION ALL " : " UNION ") + recursive + ")";
+	}
+
+	//! The columns of a derived table named c0, c1, ..., as DuckDB names them
+	static void SetDerivedColumns(std::vector<DerivedColumn> &columns, const std::vector<std::string> &names,
+	                              const std::vector<TypeClass> &types, const std::vector<std::string> &aliases) {
+		if (aliases.size() > types.size()) {
+			Decline("more column aliases than columns");
+		}
+		columns.clear();
+		for (idx_t i = 0; i < types.size(); i++) {
+			DerivedColumn column;
+			column.name = i < aliases.size() ? aliases[i] : i < names.size() ? names[i] : std::string();
+			column.sql_name = "c" + std::to_string(i);
+			column.type = types[i];
+			columns.push_back(std::move(column));
+		}
 	}
 
 	std::string WriteSetOperationNode(const JSONValue &node, std::vector<TypeClass> &types) {
@@ -545,19 +754,21 @@ private:
 			Decline("the set operation " + setop_type + (all ? " ALL" : ""));
 		}
 		std::string sql;
+		std::vector<std::string> first_names;
 		auto &children = node.GetItems("children");
 		if (children.size() < 2) {
 			Decline("a set operation without two inputs");
 		}
 		for (idx_t i = 0; i < children.size(); i++) {
 			auto &child = children[i];
-			if (child.GetString("type") != "SELECT_NODE" || !child.GetItems("modifiers").empty()) {
+			if (child.GetString("type") != "SELECT_NODE" || !child.GetItems("modifiers").empty() || HasCTEs(child)) {
 				Decline("a set operation of queries that are not plain SELECTs");
 			}
 			std::vector<TypeClass> child_types;
 			auto child_sql = WriteSelectNode(child, child_types, true);
 			if (i == 0) {
 				types = child_types;
+				first_names = result_names;
 			} else {
 				if (child_types.size() != types.size()) {
 					Decline("a set operation of queries with different numbers of columns");
@@ -569,6 +780,7 @@ private:
 			}
 			sql += "(" + child_sql + ")";
 		}
+		result_names = first_names;
 		std::string orders;
 		std::string limit;
 		for (auto &modifier : node.GetItems("modifiers")) {
@@ -623,7 +835,8 @@ private:
 		select_items.clear();
 		auto from_table = node.Get("from_table");
 		std::string from;
-		if (from_table && from_table->GetString("type") != "EMPTY_FROM") {
+		auto from_type = from_table ? from_table->GetString("type") : std::string();
+		if (from_table && from_type != "EMPTY" && from_type != "EMPTY_FROM") {
 			from = WriteTableRef(*from_table);
 		}
 		bool distinct = false;
@@ -650,12 +863,30 @@ private:
 				continue;
 			}
 			SelectItem item;
+			saw_window = false;
 			item.written = WriteExpression(expr, Scope::SELECT_LIST);
+			item.written.window = saw_window;
 			item.alias = expr.GetString("alias");
+			item.name = item.alias;
+			auto &column_names = expr.GetItems("column_names");
+			if (item.name.empty() && expr.GetString("class") == "COLUMN_REF" && !column_names.empty()) {
+				item.name = column_names.back().text;
+			}
 			select_items.push_back(std::move(item));
 		}
 		if (select_items.empty()) {
 			Decline("a query without columns");
+		}
+		result_names.clear();
+		bool has_window = false;
+		bool has_aggregate = false;
+		for (auto &item : select_items) {
+			result_names.push_back(item.name);
+			has_window = has_window || item.written.window;
+			has_aggregate = has_aggregate || item.written.aggregate;
+		}
+		if (has_window && (grouped || has_aggregate || node.Get("having"))) {
+			Decline("a window function in a grouped query");
 		}
 		// the strings of the groups and of distinct rows are compared by their bytes
 		bool binary_items = distinct || set_operation_input || grouped;
@@ -667,6 +898,10 @@ private:
 			if (grouped && !item.written.aggregate && version.server_type == MySQLServerType::MYSQL) {
 				// the column depends on the groups, which ONLY_FULL_GROUP_BY does not always see
 				item_sql = "ANY_VALUE(" + item_sql + ")";
+			}
+			if (signed_integer_items && item.written.type == TypeClass::INTEGER) {
+				// a column of a recursive CTE: MySQL types it as the anchor, e.g. INT for a 0
+				item_sql = "CAST(" + item_sql + " AS SIGNED)";
 			}
 			sql += i > 0 ? ", " : "";
 			sql += item_sql + " AS " + mysqlutil::WriteIdentifier("c" + std::to_string(i));
@@ -693,9 +928,11 @@ private:
 					}
 					key = select_items[position - 1].written;
 				} else {
-					key = WriteExpression(group, Scope::WHERE);
+					saw_window = false;
+					key = WriteExpression(group, Scope::GROUP);
+					key.window = key.window || saw_window;
 				}
-				if (key.aggregate) {
+				if (key.aggregate || key.window) {
 					Decline("an aggregate in GROUP BY");
 				}
 				keys += (keys.empty() ? "" : ", ") + Binary(key);
@@ -704,7 +941,11 @@ private:
 		}
 		auto having = node.Get("having");
 		if (having) {
+			saw_window = false;
 			sql += " HAVING " + WriteCondition(*having, Scope::HAVING);
+			if (saw_window) {
+				Decline("a window function in HAVING");
+			}
 		}
 		if (order_modifier) {
 			std::string orders;
@@ -721,10 +962,15 @@ private:
 					}
 					key = select_items[position - 1].written;
 				} else {
+					saw_window = false;
 					key = WriteExpression(*expression, Scope::ORDER);
+					key.window = key.window || saw_window;
 				}
 				if (grouped && !key.aggregate && version.server_type == MySQLServerType::MYSQL) {
 					Decline("an ORDER BY of a grouped query");
+				}
+				if (key.window) {
+					Decline("an ORDER BY of a window function");
 				}
 				orders += (orders.empty() ? "" : ", ") + OrderTerm(key, order);
 			}
@@ -863,8 +1109,17 @@ private:
 
 	std::string WriteTableRef(const JSONValue &ref) {
 		auto type = ref.GetString("type");
-		if (ref.Get("sample") || !ref.GetItems("column_name_alias").empty()) {
-			Decline("a table reference with a sample or column aliases");
+		if (ref.Get("sample")) {
+			Decline("a table reference with a sample");
+		}
+		if (type == "SUBQUERY") {
+			return WriteSubqueryRef(ref);
+		}
+		if (type == "EXPRESSION_LIST") {
+			return WriteValuesRef(ref);
+		}
+		if (!ref.GetItems("column_name_alias").empty()) {
+			Decline("a table reference with column aliases");
 		}
 		if (type == "BASE_TABLE") {
 			return WriteBaseTable(ref);
@@ -904,7 +1159,146 @@ private:
 		Decline("a table reference of type " + type);
 	}
 
+	//! Adds a derived table to the relations of the query, and returns what its columns are qualified with
+	std::string AddDerived(const std::string &alias, std::vector<DerivedColumn> columns) {
+		Relation relation;
+		relation.binding = alias;
+		relation.prefix = mysqlutil::WriteIdentifier(alias.empty() ? NextDerivedName() : alias);
+		relation.info = nullptr;
+		relation.derived = std::move(columns);
+		for (auto &existing : relations) {
+			if (!alias.empty() && mysqlutil::CIEquals(existing.binding, alias)) {
+				Decline("two tables named " + alias);
+			}
+		}
+		relations.push_back(std::move(relation));
+		return relations.back().prefix;
+	}
+
+	std::vector<std::string> ColumnAliases(const JSONValue &ref) {
+		std::vector<std::string> aliases;
+		for (auto &alias : ref.GetItems("column_name_alias")) {
+			if (alias.kind != JSONValue::Kind::STRING) {
+				Decline("a column alias");
+			}
+			aliases.push_back(alias.text);
+		}
+		return aliases;
+	}
+
+	//! A subquery in FROM, written by a writer of its own: it sees none of the other tables of the query
+	std::string WriteSubqueryRef(const JSONValue &ref) {
+		for (auto &member : ref.members) {
+			if (member.first != "type" && member.first != "alias" && member.first != "subquery" &&
+			    member.first != "column_name_alias" && member.first != "lateral") {
+				Decline("a subquery with " + member.first);
+			}
+		}
+		auto lateral = ref.GetString("lateral");
+		if (!lateral.empty() && lateral != "IMPLICIT" && lateral != "NOT_LATERAL") {
+			Decline("a LATERAL subquery");
+		}
+		auto statement = ref.Get("subquery");
+		auto node = statement ? statement->Get("node") : nullptr;
+		if (!node) {
+			Decline("a subquery without query");
+		}
+		auto child = Child();
+		std::vector<TypeClass> types;
+		auto sql = child.WriteQueryNode(*node, types, true);
+		std::vector<DerivedColumn> columns;
+		SetDerivedColumns(columns, child.result_names, types, ColumnAliases(ref));
+		auto alias = ref.GetString("alias");
+		auto prefix = AddDerived(alias, std::move(columns));
+		return "(" + sql + ") AS " + prefix;
+	}
+
+	//! A VALUES list, written as the SELECTs of a UNION ALL, as MySQL names the columns of VALUES differently
+	std::string WriteValuesRef(const JSONValue &ref) {
+		for (auto &member : ref.members) {
+			if (member.first != "type" && member.first != "alias" && member.first != "values" &&
+			    member.first != "expected_names" && member.first != "column_name_alias" &&
+			    !(member.first == "expected_types" && member.second.items.empty())) {
+				Decline("a VALUES list with " + member.first);
+			}
+		}
+		auto &rows = ref.GetItems("values");
+		if (rows.empty()) {
+			Decline("an empty VALUES list");
+		}
+		std::vector<TypeClass> types;
+		std::string sql;
+		// the values see no table
+		auto child = Child();
+		for (idx_t r = 0; r < rows.size(); r++) {
+			auto &row = rows[r].items;
+			if (row.empty() || (r > 0 && row.size() != types.size())) {
+				Decline("VALUES rows of different lengths");
+			}
+			sql += r == 0 ? "SELECT " : " UNION ALL SELECT ";
+			for (idx_t c = 0; c < row.size(); c++) {
+				auto written = child.WriteExpression(row[c], Scope::SELECT_LIST);
+				if (written.aggregate || written.window) {
+					Decline("an aggregate in VALUES");
+				}
+				if (r == 0) {
+					types.push_back(written.type);
+				} else if (types[c] == TypeClass::NUL) {
+					types[c] = written.type;
+				} else if (written.type != types[c] && written.type != TypeClass::NUL) {
+					// DuckDB and MySQL combine the types of the rows differently
+					Decline("VALUES of different types in a column");
+				}
+				sql += (c > 0 ? ", " : "") + written.sql;
+				if (r == 0) {
+					sql += " AS " + mysqlutil::WriteIdentifier("c" + std::to_string(c));
+				}
+			}
+		}
+		std::vector<std::string> names;
+		auto &expected_names = ref.GetItems("expected_names");
+		for (idx_t c = 0; c < types.size(); c++) {
+			if (types[c] == TypeClass::NUL || types[c] == TypeClass::BOOLEAN || types[c] == TypeClass::OTHER) {
+				Decline("a VALUES column of NULLs or booleans");
+			}
+			names.push_back(c < expected_names.size() ? expected_names[c].text : "col" + std::to_string(c));
+		}
+		std::vector<DerivedColumn> columns;
+		SetDerivedColumns(columns, names, types, ColumnAliases(ref));
+		auto prefix = AddDerived(ref.GetString("alias"), std::move(columns));
+		return "(" + sql + ") AS " + prefix;
+	}
+
+	//! A CTE in scope that an unqualified table name refers to
+	const CTEDefinition *FindCTE(const std::string &name) {
+		for (idx_t i = ctes.size(); i > 0; i--) {
+			if (mysqlutil::CIEquals(ctes[i - 1].name, name)) {
+				return &ctes[i - 1];
+			}
+		}
+		return nullptr;
+	}
+
 	std::string WriteBaseTable(const JSONValue &ref) {
+		auto table_name = ref.GetString("table_name");
+		if (cte_names->count(mysqlutil::Lower(table_name)) > 0) {
+			// as in DuckDB, an unqualified name refers to the CTE in scope, and to the table when none is; like the
+			// original extension, a qualified reference to a table named like a CTE of the query is not written
+			auto qualified = ref.Get("qualified_name");
+			if (!ref.GetString("schema_name").empty() || !ref.GetString("catalog_name").empty() ||
+			    (qualified && qualified->GetItems("path").size() > 1)) {
+				Decline("a qualified table named like a common table expression");
+			}
+			auto cte = FindCTE(table_name);
+			if (cte) {
+				if (ref.Get("at_clause")) {
+					Decline("a common table expression with AT");
+				}
+				auto alias = ref.GetString("alias");
+				auto prefix = AddDerived(alias.empty() ? cte->name : alias, cte->columns);
+				return mysqlutil::WriteIdentifier(cte->name) + " AS " + prefix;
+			}
+		}
 		auto &table = FindTable(ref);
 		auto &info = table.GetInfo();
 		auto alias = ref.GetString("alias");
@@ -940,10 +1334,21 @@ private:
 				continue;
 			}
 			found = true;
+			if (!relation.info) {
+				for (auto &column : relation.derived) {
+					SelectItem item;
+					item.written = WriteDerivedColumn(relation, column);
+					item.alias = column.name;
+					item.name = column.name;
+					select_items.push_back(std::move(item));
+				}
+				continue;
+			}
 			for (auto &column : relation.info->columns) {
 				SelectItem item;
 				item.written = WriteColumn(relation, column);
 				item.alias = column.name;
+				item.name = column.name;
 				select_items.push_back(std::move(item));
 			}
 		}
@@ -956,7 +1361,7 @@ private:
 	// Expressions
 	//===--------------------------------------------------------------------===//
 	//! Where an expression is: decides how a name that is not a column is resolved
-	enum class Scope : uint8_t { SELECT_LIST, WHERE, HAVING, ORDER };
+	enum class Scope : uint8_t { SELECT_LIST, WHERE, GROUP, HAVING, ORDER };
 
 	static bool IntegerConstant(const JSONValue &expr, int64_t &result) {
 		if (expr.GetString("class") != "CONSTANT") {
@@ -1063,11 +1468,54 @@ private:
 		}
 	}
 
+	Written WriteDerivedColumn(const Relation &relation, const DerivedColumn &column) {
+		return {relation.prefix + "." + mysqlutil::WriteIdentifier(column.sql_name), column.type};
+	}
+
+	//! The column of a derived table named `name`, null when it has none; declines an ambiguous name
+	static const DerivedColumn *FindDerivedColumn(const Relation &relation, const std::string &name) {
+		const DerivedColumn *result = nullptr;
+		for (auto &column : relation.derived) {
+			if (!column.name.empty() && mysqlutil::CIEquals(column.name, name)) {
+				if (result) {
+					Decline("the ambiguous column " + name);
+				}
+				result = &column;
+			}
+		}
+		return result;
+	}
+
+	//! The value functions DuckDB binds a name to when no column has it, written in modifications only
+	std::optional<Written> WriteValueFunction(const std::string &name) {
+		if (!modification) {
+			return std::nullopt;
+		}
+		auto lower = mysqlutil::Lower(name);
+		if (lower == "current_date") {
+			return Written {"CURRENT_DATE", TypeClass::DATE};
+		}
+		if (lower == "current_timestamp" || lower == "localtimestamp") {
+			return Written {mysqlutil::Upper(lower), TypeClass::TIMESTAMP};
+		}
+		if (lower == "current_time" || lower == "localtime") {
+			return Written {mysqlutil::Upper(lower), TypeClass::OTHER};
+		}
+		return std::nullopt;
+	}
+
 	Written WriteColumnRef(const JSONValue &expr, Scope scope) {
 		auto &names = expr.GetItems("column_names");
 		if (names.size() == 2) {
 			for (auto &relation : relations) {
 				if (!mysqlutil::CIEquals(relation.binding, names[0].text)) {
+					continue;
+				}
+				if (!relation.info) {
+					auto column = FindDerivedColumn(relation, names[1].text);
+					if (column) {
+						return WriteDerivedColumn(relation, *column);
+					}
 					continue;
 				}
 				for (auto &column : relation.info->columns) {
@@ -1091,10 +1539,22 @@ private:
 		}
 		const Relation *found_relation = nullptr;
 		const MySQLColumnInfo *found_column = nullptr;
+		const DerivedColumn *found_derived = nullptr;
 		for (auto &relation : relations) {
+			if (!relation.info) {
+				auto column = FindDerivedColumn(relation, name);
+				if (column) {
+					if (found_column || found_derived) {
+						Decline("the ambiguous column " + name);
+					}
+					found_relation = &relation;
+					found_derived = column;
+				}
+				continue;
+			}
 			for (auto &column : relation.info->columns) {
 				if (mysqlutil::CIEquals(column.name, name)) {
-					if (found_column) {
+					if (found_column || found_derived) {
 						Decline("the ambiguous column " + name);
 					}
 					found_relation = &relation;
@@ -1105,7 +1565,15 @@ private:
 		if (found_column) {
 			return WriteColumn(*found_relation, *found_column);
 		}
-		if (scope != Scope::SELECT_LIST) {
+		if (found_derived) {
+			return WriteDerivedColumn(*found_relation, *found_derived);
+		}
+		auto value_function = WriteValueFunction(name);
+		if (value_function) {
+			return *value_function;
+		}
+		// MySQL resolves no alias in WHERE, and DuckDB none in the select list
+		if (scope == Scope::GROUP || scope == Scope::HAVING) {
 			auto alias = FindAlias(name);
 			if (alias) {
 				return *alias;
@@ -1124,6 +1592,9 @@ private:
 				}
 				result = item.written;
 			}
+		}
+		if (result && result->window) {
+			saw_window = true;
 		}
 		if (result) {
 			result->sql = "(" + result->sql + ")";
@@ -1232,6 +1703,9 @@ private:
 		auto written = WriteExpression(*child, scope);
 		if (target == "DOUBLE" && IsNumeric(written.type)) {
 			return {"(" + written.sql + " * 1e0)", TypeClass::DOUBLE, written.aggregate};
+		}
+		if (target == "DATE" && (written.type == TypeClass::DATE || written.type == TypeClass::TIMESTAMP)) {
+			return {"CAST(" + written.sql + " AS DATE)", TypeClass::DATE, written.aggregate};
 		}
 		if (target == "TIMESTAMP" && written.type == TypeClass::DATE) {
 			return {"CAST(" + written.sql + " AS DATETIME)", TypeClass::TIMESTAMP, written.aggregate};
@@ -1438,6 +1912,9 @@ private:
 		if (expression_class == "CASE") {
 			return WriteCase(expr, scope);
 		}
+		if (expression_class == "WINDOW") {
+			return WriteWindow(expr, scope);
+		}
 		if (expression_class == "FUNCTION") {
 			return WriteFunction(expr, scope);
 		}
@@ -1454,9 +1931,9 @@ private:
 		if (!node) {
 			Decline("a subquery without query");
 		}
-		PushdownWriter writer(context, transaction);
+		auto writer = Child();
 		std::vector<TypeClass> types;
-		auto sql = "(" + writer.WriteQueryNode(*node, types) + ")";
+		auto sql = "(" + writer.WriteQueryNode(*node, types, true) + ")";
 		auto subquery_type = expr.GetString("subquery_type");
 		if (subquery_type == "EXISTS") {
 			return {"(EXISTS " + sql + ")", TypeClass::BOOLEAN};
@@ -1676,6 +2153,180 @@ private:
 		Decline("the function " + name);
 	}
 
+	static bool Present(const JSONValue *value) {
+		return value && value->kind != JSONValue::Kind::NUL;
+	}
+
+	static bool IsTrue(const JSONValue *value) {
+		return value && value->kind == JSONValue::Kind::BOOLEAN && value->boolean;
+	}
+
+	//! A bound of a window frame: ROWS with constant offsets, or RANGE to the current row's peers
+	std::string FrameBound(const std::string &bound, const JSONValue *offset, bool &rows, bool &range) {
+		if (bound == "UNBOUNDED_PRECEDING") {
+			return "UNBOUNDED PRECEDING";
+		}
+		if (bound == "UNBOUNDED_FOLLOWING") {
+			return "UNBOUNDED FOLLOWING";
+		}
+		if (bound == "CURRENT_ROW_ROWS") {
+			rows = true;
+			return "CURRENT ROW";
+		}
+		if (bound == "CURRENT_ROW_RANGE") {
+			range = true;
+			return "CURRENT ROW";
+		}
+		if (bound == "EXPR_PRECEDING_ROWS" || bound == "EXPR_FOLLOWING_ROWS") {
+			int64_t value;
+			if (!Present(offset) || !IntegerConstant(*offset, value) || value < 0) {
+				Decline("a window frame of an offset that is not a constant row count");
+			}
+			rows = true;
+			return std::to_string(value) + (bound == "EXPR_PRECEDING_ROWS" ? " PRECEDING" : " FOLLOWING");
+		}
+		Decline("the window frame bound " + bound);
+	}
+
+	Written WriteWindow(const JSONValue &expr, Scope scope) {
+		if (!version.SupportsWindowFunctions()) {
+			Decline("window functions on a server without them");
+		}
+		if (scope != Scope::SELECT_LIST || in_aggregate || in_window) {
+			Decline("a window function outside the select list");
+		}
+		static const char *KNOWN[] = {"class",          "type",         "alias",          "function_name",
+		                              "schema",         "catalog",      "partitions",     "orders",
+		                              "start",          "end",          "start_expr",     "end_expr",
+		                              "offset_expr",    "default_expr", "ignore_nulls",   "filter_expr",
+		                              "exclude_clause", "distinct",     "arg_orders",     "has_ignore_nulls",
+		                              "arguments",      "children",     "qualified_name", "is_legacy_function_call"};
+		for (auto &member : expr.members) {
+			bool known = false;
+			for (auto key : KNOWN) {
+				known = known || member.first == key;
+			}
+			if (!known) {
+				Decline("a window function with " + member.first);
+			}
+		}
+		auto qualified = expr.Get("qualified_name");
+		if ((qualified && qualified->GetItems("path").size() > 1) || !expr.GetString("schema").empty() ||
+		    !expr.GetString("catalog").empty()) {
+			Decline("a qualified window function");
+		}
+		auto exclude = expr.GetString("exclude_clause");
+		if (IsTrue(expr.Get("ignore_nulls")) || IsTrue(expr.Get("distinct")) || Present(expr.Get("filter_expr")) ||
+		    !expr.GetItems("arg_orders").empty() || (!exclude.empty() && exclude != "NO_OTHER")) {
+			Decline("a window function with IGNORE NULLS, DISTINCT, FILTER, ORDER BY arguments or EXCLUDE");
+		}
+		auto name = mysqlutil::Lower(expr.GetString("function_name"));
+		auto arguments = Arguments(expr);
+		in_window = true;
+		Written result;
+		bool framed = false;
+		if ((name == "row_number" || name == "rank" || name == "dense_rank") && arguments.empty()) {
+			result = {mysqlutil::Upper(name) + "()", TypeClass::INTEGER};
+		} else if ((name == "percent_rank" || name == "cume_dist") && arguments.empty()) {
+			result = {mysqlutil::Upper(name) + "()", TypeClass::DOUBLE};
+		} else if (name == "ntile" && arguments.size() == 1) {
+			int64_t buckets;
+			if (!IntegerConstant(*arguments[0], buckets) || buckets < 1) {
+				Decline("NTILE of something else than a positive constant");
+			}
+			result = {"NTILE(" + std::to_string(buckets) + ")", TypeClass::INTEGER};
+		} else if ((name == "lead" || name == "lag") && arguments.size() >= 1 && arguments.size() <= 3) {
+			auto arg = WriteExpression(*arguments[0], scope);
+			auto offset = expr.Get("offset_expr");
+			auto default_value = expr.Get("default_expr");
+			if (arguments.size() >= 2) {
+				if (Present(offset)) {
+					Decline("LEAD or LAG with two offsets");
+				}
+				offset = arguments[1];
+			}
+			if (Present(default_value) || arguments.size() == 3) {
+				Decline("LEAD or LAG with a default");
+			}
+			std::string offset_sql;
+			if (Present(offset)) {
+				int64_t value;
+				if (!IntegerConstant(*offset, value) || value < 0) {
+					Decline("LEAD or LAG of an offset that is not a constant row count");
+				}
+				offset_sql = ", " + std::to_string(value);
+			}
+			if (arg.type == TypeClass::NUL) {
+				Decline("LEAD or LAG of NULL");
+			}
+			result = {mysqlutil::Upper(name) + "(" + arg.sql + offset_sql + ")", arg.type};
+		} else if ((name == "first_value" || name == "last_value") && arguments.size() == 1) {
+			auto arg = WriteExpression(*arguments[0], scope);
+			if (arg.type == TypeClass::NUL) {
+				Decline(name + " of NULL");
+			}
+			result = {mysqlutil::Upper(name) + "(" + arg.sql + ")", arg.type};
+			framed = true;
+		} else if (name == "count_star" || name == "count" || name == "sum" || name == "avg" || name == "min" ||
+		           name == "max") {
+			in_aggregate = true;
+			result = WriteAggregate(name, arguments, false, scope);
+			in_aggregate = false;
+			framed = true;
+		} else {
+			Decline("the window function " + name);
+		}
+		if (result.aggregate) {
+			Decline("an aggregate in a window function");
+		}
+		std::string over;
+		for (auto &partition : expr.GetItems("partitions")) {
+			auto key = WriteExpression(partition, scope);
+			if (key.aggregate || key.type == TypeClass::NUL) {
+				Decline("a window partitioned by an aggregate or NULL");
+			}
+			over += (over.empty() ? "PARTITION BY " : ", ") + Binary(key);
+		}
+		std::string orders;
+		for (auto &order : expr.GetItems("orders")) {
+			auto expression = order.Get("expression");
+			if (!expression) {
+				Decline("a window ORDER BY without expression");
+			}
+			auto key = WriteExpression(*expression, scope);
+			if (key.aggregate) {
+				Decline("a window ordered by an aggregate");
+			}
+			orders += (orders.empty() ? "" : ", ") + OrderTerm(key, order);
+		}
+		if (!orders.empty()) {
+			over += (over.empty() ? "" : " ") + std::string("ORDER BY ") + orders;
+		}
+		auto start = expr.GetString("start");
+		auto end = expr.GetString("end");
+		bool default_frame =
+		    (start.empty() || start == "UNBOUNDED_PRECEDING") && (end.empty() || end == "CURRENT_ROW_RANGE");
+		if (!framed && !default_frame) {
+			Decline("a window frame of " + name);
+		}
+		if (!default_frame) {
+			bool rows = false;
+			bool range = false;
+			auto start_sql = FrameBound(start, expr.Get("start_expr"), rows, range);
+			auto end_sql = FrameBound(end, expr.Get("end_expr"), rows, range);
+			if (rows && range) {
+				Decline("a window frame mixing ROWS and RANGE");
+			}
+			over += std::string(over.empty() ? "" : " ") + (range ? "RANGE" : "ROWS") + " BETWEEN " + start_sql +
+			        " AND " + end_sql;
+		}
+		in_window = false;
+		saw_window = true;
+		result.sql += " OVER (" + over + ")";
+		result.window = true;
+		return result;
+	}
+
 	Written WriteAggregate(const std::string &name, const std::vector<const JSONValue *> &arguments, bool distinct,
 	                       Scope scope) {
 		std::string distinct_sql = distinct ? "DISTINCT " : "";
@@ -1717,7 +2368,19 @@ private:
 	std::vector<Relation> relations;
 	std::vector<SelectItem> select_items;
 	bool in_aggregate = false;
+	bool in_window = false;
+	//! Whether the expression written last contains a window function, directly or through an alias
+	bool saw_window = false;
 	const MySQLTableInfo *modified_table = nullptr;
+	//! The names DuckDB gives the columns of the query written last
+	std::vector<std::string> result_names;
+	//! Whether integer columns are written as BIGINT, for the anchor of a recursive CTE
+	bool signed_integer_items = false;
+	//! The CTEs in scope
+	std::vector<CTEDefinition> ctes;
+	//! The names of all CTEs of the statement, shared with the writers of nested queries
+	std::shared_ptr<std::set<std::string>> cte_names;
+	std::shared_ptr<idx_t> derived_count;
 	//! The columns of the modified table an expression read
 	std::set<std::string> referenced;
 };
@@ -1739,6 +2402,7 @@ bool TranslatePushdownQuery(Context &context, MySQLTransaction &transaction, std
 		}
 		PushdownWriter writer(context, transaction, true);
 		try {
+			writer.Prepare(node);
 			if (DefaultCollationScope(context) == CollationScope::GLOBAL) {
 				// DuckDB compares strings with the default collation, while MySQL compares them by their bytes here
 				Decline("a default collation");
@@ -1763,6 +2427,7 @@ bool TranslatePushdownQuery(Context &context, MySQLTransaction &transaction, std
 	}
 	try {
 		PushdownWriter writer(context, transaction);
+		writer.Prepare(node);
 		sql = writer.WriteQuery(node);
 		return true;
 	} catch (NotPushable &ex) {

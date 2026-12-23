@@ -505,6 +505,10 @@ bool MySQLVersion::SupportsWindowFunctions() const {
 	return server_type == MySQLServerType::MARIADB ? IsAtLeast(10, 2, 2) : IsAtLeast(8, 0, 11);
 }
 
+bool MySQLVersion::SupportsCTEs() const {
+	return SupportsWindowFunctions();
+}
+
 bool MySQLVersion::SupportsExceptIntersect(bool all) const {
 	if (server_type == MySQLServerType::MARIADB) {
 		return all ? IsAtLeast(10, 5, 0) : IsAtLeast(10, 3, 0);

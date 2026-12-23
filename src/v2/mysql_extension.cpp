@@ -182,5 +182,7 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	          nullptr, true);
 
 	auto catalog = VirtualCatalog::Create<MySQLDatabase>(factory, MYSQL_CATALOG_TYPE);
+	// ALTER TABLE reaches MySQL unchecked, which reports its own errors, as the original extension's ALTER does
+	catalog.SetValidatesAlterations(true);
 	extension.Register(catalog);
 }

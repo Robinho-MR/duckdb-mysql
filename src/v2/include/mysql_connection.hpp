@@ -56,6 +56,8 @@ struct MySQLVersion {
 	static MySQLVersion Parse(const std::string &version);
 	bool IsAtLeast(idx_t major, idx_t minor, idx_t patch) const;
 	bool SupportsWindowFunctions() const;
+	//! Common table expressions, recursive ones included: MySQL 8.0 / MariaDB 10.2
+	bool SupportsCTEs() const;
 	bool SupportsExceptIntersect(bool all) const;
 	//! The NO PAD binary collation string comparisons use, empty when there is none
 	std::string GetBinaryCollation() const;

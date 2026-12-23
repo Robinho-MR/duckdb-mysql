@@ -493,9 +493,16 @@ VirtualCatalogEntry &MySQLTransaction::BuildEntry(Context &context, MySQLSchema 
 	if (!table_info.is_view) {
 		info.SetComment(table_info.comment);
 	}
-	if (!table_info.primary_key.empty() && !table_info.is_view) {
-		// UPDATE and DELETE that are not run in MySQL find their rows by the primary key
-		info.SetRowIdentity(table_info.primary_key);
+	if (!table_info.is_view) {
+		auto identity = table_info.primary_key;
+		if (identity.empty()) {
+			// only so that the refusal of BeginModification is reached: never used to write, as no UPDATE or DELETE
+			// runs locally
+			for (idx_t i = 0; i < table_info.columns.size(); i++) {
+				identity.push_back(i);
+			}
+		}
+		info.SetRowIdentity(std::move(identity));
 	}
 	info.SetScanFunction(database.GetScanFunction());
 	return Keep(std::make_unique<MySQLTable>(schema, info, std::move(table_info)));
@@ -825,7 +832,9 @@ void MySQLSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		sql += " TO " + mysqlutil::WriteIdentifier(std::string(input.GetNewName()));
 		break;
 	case Alteration::ADD_COLUMN: {
-		sql += " ADD COLUMN  " + mysqlutil::WriteIdentifier(std::string(input.GetNewName())) + " ";
+		// the catalog validates alterations: MySQL checks the columns and reports its own errors
+		sql += std::string(" ADD COLUMN  ") + (input.GetIfExists() ? "IF NOT EXISTS " : "") +
+		       mysqlutil::WriteIdentifier(std::string(input.GetNewName())) + " ";
 		// the type as DuckDB writes it, like the original extension
 		sql += input.GetColumnType().ToText();
 		auto default_value = input.GetColumnDefault();
@@ -835,6 +844,9 @@ void MySQLSchema::AlterTable(VirtualTableEntry &table, TableAlterInput &input) {
 		break;
 	}
 	case Alteration::DROP_COLUMN:
+		if (input.GetIfExists()) {
+			ThrowError(ErrorCode::NOT_IMPLEMENTED, "DROP COLUMN IF EXISTS not supported in MySQL");
+		}
 		sql += " DROP COLUMN  " +
 		       mysqlutil::WriteIdentifier(MySQLColumnName(mysql_table, std::string(input.GetColumnName())));
 		break;
