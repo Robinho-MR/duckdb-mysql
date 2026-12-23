@@ -407,6 +407,11 @@ void CollectCTENames(const JSONValue &value, std::set<std::string> &names) {
 	}
 }
 
+//! Where in the SQL text a construct was: does not change what it means
+bool IsLocation(const std::string &key) {
+	return key == "query_location" || key == "query_location_length";
+}
+
 class PushdownWriter {
 public:
 	PushdownWriter(Context &context, MySQLTransaction &transaction, bool modification = false)
@@ -671,7 +676,8 @@ private:
 	                              const std::vector<std::string> &aliases) {
 		for (auto &member : node.members) {
 			if (member.first != "type" && member.first != "cte_name" && member.first != "union_all" &&
-			    member.first != "left" && member.first != "right" && member.first != "aliases") {
+			    member.first != "left" && member.first != "right" && member.first != "aliases" &&
+			    !IsLocation(member.first) && !(member.first == "cte_map" && !HasCTEs(node))) {
 				Decline("a recursive common table expression with " + member.first);
 			}
 		}
@@ -1190,7 +1196,7 @@ private:
 	std::string WriteSubqueryRef(const JSONValue &ref) {
 		for (auto &member : ref.members) {
 			if (member.first != "type" && member.first != "alias" && member.first != "subquery" &&
-			    member.first != "column_name_alias" && member.first != "lateral") {
+			    member.first != "column_name_alias" && member.first != "lateral" && !IsLocation(member.first)) {
 				Decline("a subquery with " + member.first);
 			}
 		}
@@ -1218,7 +1224,7 @@ private:
 		for (auto &member : ref.members) {
 			if (member.first != "type" && member.first != "alias" && member.first != "values" &&
 			    member.first != "expected_names" && member.first != "column_name_alias" &&
-			    !(member.first == "expected_types" && member.second.items.empty())) {
+			    !(member.first == "expected_types" && member.second.items.empty()) && !IsLocation(member.first)) {
 				Decline("a VALUES list with " + member.first);
 			}
 		}
@@ -1319,7 +1325,7 @@ private:
 	void ExpandStar(const JSONValue &star) {
 		for (auto &member : star.members) {
 			if (member.first != "class" && member.first != "type" && member.first != "relation_name" &&
-			    member.first != "columns" && member.first != "alias") {
+			    member.first != "columns" && member.first != "alias" && !IsLocation(member.first)) {
 				Decline("a * with " + member.first);
 			}
 		}
@@ -1693,6 +1699,10 @@ private:
 					return {"TIMESTAMP " + mysqlutil::WriteLiteral(text), TypeClass::TIMESTAMP};
 				}
 				if (target == "TIMESTAMPTZ" || target == "TIMESTAMP_TZ" || target == "TIMESTAMP WITH TIME ZONE") {
+					if (scope == Scope::SELECT_LIST && !modification) {
+						// MySQL would return a TIMESTAMP, not the instant
+						Decline("a TIMESTAMP WITH TIME ZONE in the select list");
+					}
 					return WriteTimestampTzLiteral(text);
 				}
 				if (target == "TIME" && modification && text.find('\0') == std::string::npos) {
@@ -2206,7 +2216,7 @@ private:
 			for (auto key : KNOWN) {
 				known = known || member.first == key;
 			}
-			if (!known) {
+			if (!known && !IsLocation(member.first)) {
 				Decline("a window function with " + member.first);
 			}
 		}
@@ -2352,6 +2362,10 @@ private:
 		if (name == "sum") {
 			auto type = arg.type == TypeClass::UNSIGNED ? TypeClass::INTEGER : arg.type;
 			return {"SUM(" + distinct_sql + arg.sql + ")", type};
+		}
+		if (distinct) {
+			// MySQL would deduplicate the DOUBLE values the argument is converted to
+			Decline("AVG(DISTINCT)");
 		}
 		// MySQL averages integers and decimals as decimals of four more digits
 		return {"AVG(" + distinct_sql + "(" + arg.sql + " * 1e0))", TypeClass::DOUBLE};
