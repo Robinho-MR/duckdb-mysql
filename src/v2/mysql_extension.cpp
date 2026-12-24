@@ -184,5 +184,9 @@ DUCKDB_CPP_EXTENSION_ENTRYPOINT(Extension &extension, Context &context) {
 	auto catalog = VirtualCatalog::Create<MySQLDatabase>(factory, MYSQL_CATALOG_TYPE);
 	// ALTER TABLE reaches MySQL unchecked, which reports its own errors, as the original extension's ALTER does
 	catalog.SetValidatesAlterations(true);
+	// DROP and CREATE OR REPLACE of a table or view reach MySQL with the kind the statement names, as in the original
+	catalog.SetValidatesDropKinds(true);
+	// INSERT runs as MYSQL_INSERT and CREATE TABLE AS as MYSQL_CREATE_TABLE_AS, as in the original
+	catalog.SetOperatorPrefix("MYSQL");
 	extension.Register(catalog);
 }

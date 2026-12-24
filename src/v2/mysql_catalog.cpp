@@ -790,8 +790,10 @@ VirtualViewEntry &MySQLSchema::CreateView(ViewCreateInput &input) {
 void MySQLSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 	auto &transaction = GetMySQLTransaction(input);
 	auto &mysql_table = table.Cast<MySQLTable>();
-	std::string sql = std::string(mysql_table.GetInfo().is_view ? "DROP VIEW " : "DROP TABLE ") +
-	                  QualifiedName(mysql_name, mysql_table.GetInfo().name);
+	// MySQL views are tables here: the statement's kind is sent, so MySQL refuses the other kind, as in the original
+	auto drop_view = input.GetRequestedKind() == TableDropInput::Kind::VIEW;
+	std::string sql =
+	    std::string(drop_view ? "DROP VIEW " : "DROP TABLE ") + QualifiedName(mysql_name, mysql_table.GetInfo().name);
 	if (input.IsCascade()) {
 		sql += " CASCADE";
 	}
@@ -801,7 +803,9 @@ void MySQLSchema::DropTable(VirtualTableEntry &table, TableDropInput &input) {
 
 void MySQLSchema::DropView(VirtualViewEntry &view, ViewDropInput &input) {
 	auto &transaction = GetMySQLTransaction(input);
-	std::string sql = "DROP VIEW " + QualifiedName(mysql_name, std::string(view.GetName()));
+	auto drop_table = input.GetRequestedKind() == ViewDropInput::Kind::TABLE;
+	std::string sql =
+	    std::string(drop_table ? "DROP TABLE " : "DROP VIEW ") + QualifiedName(mysql_name, std::string(view.GetName()));
 	if (input.IsCascade()) {
 		sql += " CASCADE";
 	}
