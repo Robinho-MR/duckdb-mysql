@@ -70,11 +70,24 @@ CREATE OR REPLACE TABLE s.src_tbl (i INTEGER)
 statement ok
 INSERT INTO s.src_tbl VALUES (2), (4)
 
-# DELETE with USING clause referencing another remote table
-statement error
+# DELETE with USING clause referencing another remote table: one multi-table DELETE in MySQL
+statement ok
 DELETE FROM s.delete_tbl USING s.src_tbl WHERE s.delete_tbl.i = s.src_tbl.i
+
+query II
+SELECT * FROM s.delete_tbl ORDER BY i
 ----
-PREPARE error
+0	0
+1	10
+3	30
+
+statement ok
+DELETE FROM s.delete_tbl AS d USING s.src_tbl AS a, s.src_tbl AS b WHERE d.i = a.i - 1 AND b.i = 4
+
+query II
+SELECT * FROM s.delete_tbl ORDER BY i
+----
+0	0
 
 # DELETE using a local table in USING
 statement ok

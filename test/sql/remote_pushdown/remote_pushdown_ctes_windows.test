@@ -1,0 +1,268 @@
+# name: test/sql/remote_pushdown/remote_pushdown_ctes_windows.test
+# description: CTEs, subqueries in FROM, VALUES lists and window functions are pushed when MySQL computes the same result
+# group: [remote_pushdown]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+CREATE OR REPLACE TABLE s.p6 AS SELECT i, i * 10 AS v, i % 3 AS g FROM range(6) t(i)
+
+# a CTE
+query II
+WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+0	30
+1	10
+2	20
+
+query II
+explain WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+# a WITH in a subquery shadows the CTE of the query, which the other subqueries still see
+query II
+WITH c AS (SELECT i FROM s.p6 WHERE i < 2)
+SELECT y.m, x.n FROM (SELECT COUNT(*) AS m FROM c) y, (WITH c AS (SELECT i FROM s.p6) SELECT COUNT(*) AS n FROM c) x
+----
+2	6
+
+query II
+explain WITH c AS (SELECT i FROM s.p6 WHERE i < 2)
+SELECT y.m, x.n FROM (SELECT COUNT(*) AS m FROM c) y, (WITH c AS (SELECT i FROM s.p6) SELECT COUNT(*) AS n FROM c) x
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+# a subquery in FROM with column aliases
+query II
+SELECT x.a, x.b FROM (SELECT i, v FROM s.p6 WHERE i > 3) x(a, b) ORDER BY x.a
+----
+4	40
+5	50
+
+query II
+explain SELECT x.a, x.b FROM (SELECT i, v FROM s.p6 WHERE i > 3) x(a, b) ORDER BY x.a
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+# the integer columns of a recursive CTE are as wide as in DuckDB
+query II
+WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000)
+SELECT MAX(n), COUNT(*) FROM r
+----
+1000000000000	5
+
+query II
+explain WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000)
+SELECT MAX(n), COUNT(*) FROM r
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+# a recursive CTE of strings is not pushed: MySQL keeps the length of the strings of the anchor
+query I
+WITH RECURSIVE r(str) AS (SELECT 'a' UNION ALL SELECT str || 'b' FROM r WHERE length(str) < 3) SELECT MAX(str) FROM r, s.p6
+----
+abb
+
+query II
+explain WITH RECURSIVE r(str) AS (SELECT 'a' UNION ALL SELECT str || 'b' FROM r WHERE length(str) < 3) SELECT MAX(str) FROM r, s.p6
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+# a VALUES list of booleans is not pushed
+query II
+SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, true), (2, false)) v ON p6.i = v.col0 ORDER BY p6.i
+----
+1	true
+2	false
+
+query II
+explain SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, true), (2, false)) v ON p6.i = v.col0 ORDER BY p6.i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+# window functions
+query III
+SELECT i, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC) FROM s.p6 ORDER BY i
+----
+0	0	2
+1	1	2
+2	2	2
+3	0	1
+4	1	1
+5	2	1
+
+query II
+explain SELECT i, g, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC) FROM s.p6 ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II
+SELECT i, SUM(v) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM s.p6 ORDER BY i
+----
+0	10
+1	30
+2	60
+3	90
+4	120
+5	90
+
+query II
+explain SELECT i, SUM(v) OVER (ORDER BY i ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM s.p6 ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II
+SELECT i, LAG(v, 2) OVER (ORDER BY i) FROM s.p6 ORDER BY i
+----
+0	NULL
+1	NULL
+2	0
+3	10
+4	20
+5	30
+
+query II
+explain SELECT i, LAG(v, 2) OVER (ORDER BY i) FROM s.p6 ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+# RANGE frames of offsets are not pushed
+query II
+SELECT i, SUM(v) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s.p6 ORDER BY i
+----
+0	0
+1	10
+2	30
+3	50
+4	70
+5	90
+
+query II
+explain SELECT i, SUM(v) OVER (ORDER BY i RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM s.p6 ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+# nor window functions of grouped queries
+query II
+SELECT g, SUM(SUM(v)) OVER () FROM s.p6 GROUP BY g ORDER BY g
+----
+0	150
+1	150
+2	150
+
+query II
+explain SELECT g, SUM(SUM(v)) OVER () FROM s.p6 GROUP BY g ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+# casts of timestamps to DATE
+statement ok
+CALL mysql_execute('s', 'DROP TABLE IF EXISTS p6_ts')
+
+statement ok
+CALL mysql_execute('s', 'CREATE TABLE p6_ts (id INT, ts DATETIME)')
+
+statement ok
+CALL mysql_execute('s', 'INSERT INTO p6_ts VALUES (1, ''2026-01-02 23:59:59''), (2, ''2026-01-03 00:00:00'')')
+
+statement ok
+CALL mysql_clear_cache();
+
+query II
+SELECT id, ts::DATE FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
+----
+1	2026-01-02
+
+query II
+explain SELECT id, ts::DATE FROM s.p6_ts WHERE ts::DATE = DATE '2026-01-02'
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+statement ok
+CALL mysql_execute('s', 'DROP TABLE p6_ts')
+
+# the pushed queries give the results of the same queries run in DuckDB
+query II
+explain WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort cte
+WITH c AS (SELECT g, v FROM s.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+
+query II
+explain WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort rcte
+WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+
+query II
+explain SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query IT nosort values
+SELECT p6.i, v.col1 FROM s.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+
+query II
+explain SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s.p6 ORDER BY i
+----
+physical_plan	<REGEX>:(?s).*MYSQL_QUERY.*
+
+query IIIII nosort window
+SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s.p6 ORDER BY i
+
+statement ok
+SET mysql_enable_remote_pushdown = FALSE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s_local (TYPE MYSQL_SCANNER)
+
+statement ok
+RESET mysql_enable_remote_pushdown
+
+query II
+explain WITH c AS (SELECT g, v FROM s_local.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort cte
+WITH c AS (SELECT g, v FROM s_local.p6 WHERE i < 4) SELECT g, SUM(v) FROM c GROUP BY g ORDER BY g
+
+query II
+explain WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s_local.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query II nosort rcte
+WITH RECURSIVE r(n) AS (SELECT MIN(i) + 1 FROM s_local.p6 UNION ALL SELECT n * 1000 FROM r WHERE n < 1000000000000) SELECT n, n + 1 FROM r ORDER BY n
+
+query II
+explain SELECT p6.i, v.col1 FROM s_local.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query IT nosort values
+SELECT p6.i, v.col1 FROM s_local.p6 JOIN (VALUES (1, 'x'), (2, 'yy'), (NULL, 'z')) v ON p6.i = v.col0 ORDER BY p6.i
+
+query II
+explain SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s_local.p6 ORDER BY i
+----
+physical_plan	<!REGEX>:(?s).*MYSQL_QUERY.*
+
+query IIIII nosort window
+SELECT i, ROW_NUMBER() OVER (PARTITION BY g ORDER BY i DESC), SUM(v) OVER (ORDER BY i ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), LAG(v, 1) OVER (PARTITION BY g ORDER BY i), RANK() OVER (ORDER BY g) FROM s_local.p6 ORDER BY i
+
+statement ok
+DETACH s_local
+
+statement ok
+DROP TABLE s.p6

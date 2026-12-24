@@ -1,0 +1,36 @@
+# name: test/sql/remote_pushdown/remote_pushdown_setop_all.test
+# description: A pushed UNION ALL keeps duplicate rows and a pushed UNION removes them
+# group: [remote_pushdown]
+
+require mysql_scanner
+
+require-env MYSQL_TEST_DATABASE_AVAILABLE
+
+statement ok
+ATTACH 'host=localhost user=root port=0 database=mysqlscanner' AS s (TYPE MYSQL_SCANNER)
+
+statement ok
+CREATE OR REPLACE TABLE s.setop_all_tbl AS SELECT 1 AS i UNION ALL SELECT 1 UNION ALL SELECT 2
+
+query I
+SELECT COUNT(*) FROM (SELECT i FROM s.setop_all_tbl UNION ALL SELECT i FROM s.setop_all_tbl)
+----
+6
+
+query I
+SELECT COUNT(*) FROM (SELECT i FROM s.setop_all_tbl UNION SELECT i FROM s.setop_all_tbl)
+----
+2
+
+query I rowsort
+SELECT i FROM s.setop_all_tbl UNION ALL SELECT i FROM s.setop_all_tbl
+----
+1
+1
+1
+1
+2
+2
+
+statement ok
+DROP TABLE s.setop_all_tbl
