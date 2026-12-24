@@ -862,6 +862,10 @@ private:
 		}
 		auto &groups = node.GetItems("group_expressions");
 		bool grouped = !groups.empty();
+		if (!grouped && node.Get("having")) {
+			// MySQL filters rows resolving bare columns, DuckDB aggregates: left to DuckDB, like the original
+			Decline("HAVING without GROUP BY");
+		}
 		// the select list first: the other clauses can refer to its aliases
 		for (auto &expr : node.GetItems("select_list")) {
 			if (expr.GetString("class") == "STAR") {
@@ -967,6 +971,9 @@ private:
 						Decline("an ORDER BY position out of range");
 					}
 					key = select_items[position - 1].written;
+				} else if (expression->GetString("class") == "CONSTANT") {
+					// DuckDB rejects it (or orders by it) where MySQL ignores it: left to DuckDB, like the original
+					Decline("an ORDER BY of a constant that is not a position");
 				} else {
 					saw_window = false;
 					key = WriteExpression(*expression, Scope::ORDER);
@@ -1581,6 +1588,10 @@ private:
 		// MySQL resolves no alias in WHERE, and DuckDB none in the select list
 		if (scope == Scope::GROUP || scope == Scope::HAVING) {
 			auto alias = FindAlias(name);
+			if (alias && scope == Scope::HAVING && !alias->aggregate) {
+				// MySQL resolves the columns of the expression in HAVING, which are not grouped
+				Decline("an alias of a group key in HAVING");
+			}
 			if (alias) {
 				return *alias;
 			}
@@ -1666,7 +1677,74 @@ private:
 		return {"TIMESTAMP " + mysqlutil::WriteLiteral(local), TypeClass::TIMESTAMP};
 	}
 
+	static std::string ModifierText(const JSONValue &modifier) {
+		auto literal = modifier.Get("literal");
+		if (modifier.GetString("class") == "CONSTANT" && literal) {
+			auto kind = literal->GetString("kind");
+			if (kind == "STRING") {
+				return mysqlutil::WriteLiteral(literal->GetString("text"));
+			}
+			return kind == "NULL_LITERAL" ? "NULL" : literal->GetString("text");
+		}
+		std::string text;
+		for (auto &name : modifier.GetItems("column_names")) {
+			text += (text.empty() ? "" : ".") + name.text;
+		}
+		return text.empty() ? mysqlutil::Upper(modifier.GetString("class")) : text;
+	}
+
+	bool IsTinyIntModifier(const JSONValue &literal) {
+		auto kind = literal.GetString("kind");
+		auto text = literal.GetString("text");
+		if (kind == "INTEGER") {
+			int64_t value;
+			return ParseInteger(text, value) && value >= -128 && value <= 127;
+		}
+		if (kind == "NUMERIC") {
+			errno = 0;
+			char *end = nullptr;
+			auto value = std::strtod(text.c_str(), &end);
+			return errno == 0 && *end == '\0' && value > -128.5 && value < 127.5;
+		}
+		if (kind == "STRING") {
+			auto &factory = context.GetFactory();
+			try {
+				Value::Create(factory, varchar_t(text)).Cast(factory, factory.CreateType(LogicalTypeId::TINYINT));
+			} catch (std::exception &) {
+				return false;
+			}
+		}
+		return true;
+	}
+
+	//! The errors the original extension raises when it resolves the type of a cast to DECIMAL
+	void CheckDecimalModifiers(const JSONValue &type_expr) {
+		auto name = mysqlutil::Upper(type_expr.GetString("type_name"));
+		if (!type_expr.GetString("catalog").empty() || !type_expr.GetString("schema").empty() ||
+		    (name != "DECIMAL" && name != "DEC" && name != "NUMERIC")) {
+			return;
+		}
+		auto &modifiers = type_expr.GetItems("children");
+		for (idx_t i = 0; i < modifiers.size() && i < 2; i++) {
+			auto &modifier = modifiers[i];
+			auto literal = modifier.Get("literal");
+			if (modifier.GetString("class") != "CONSTANT" || !literal) {
+				ThrowError(ErrorCode::INVALID_INPUT,
+				           "MySQLTypes::ToLogicalType: DECIMAL type modifier must be a constant value, expression: \"" +
+				               ModifierText(modifier) + "\"");
+			}
+			if (!IsTinyIntModifier(*literal)) {
+				ThrowError(ErrorCode::INVALID_INPUT,
+				           "MySQLTypes::ToLogicalType: DECIMAL type modifier must be a TINYINT, expression: \"" +
+				               ModifierText(modifier) + "\"");
+			}
+		}
+	}
+
 	Written WriteCast(const JSONValue &expr, Scope scope) {
+		if (auto type_expr = expr.Get("type_expr")) {
+			CheckDecimalModifiers(*type_expr);
+		}
 		auto child = expr.Get("child");
 		auto try_cast = expr.Get("try_cast");
 		if (!child || (try_cast && try_cast->boolean)) {
@@ -1708,6 +1786,11 @@ private:
 				if (target == "TIME" && modification && text.find('\0') == std::string::npos) {
 					return {"TIME " + mysqlutil::WriteLiteral(text), TypeClass::OTHER};
 				}
+			}
+			// DuckDB writes a folded BIGINT constant as a cast of its integer literal
+			int64_t value;
+			if (target == "BIGINT" && IntegerConstant(*child, value)) {
+				return {std::to_string(value), TypeClass::INTEGER};
 			}
 		}
 		auto written = WriteExpression(*child, scope);
@@ -2117,6 +2200,14 @@ private:
 				Decline("arithmetic on values that are not signed numbers");
 			}
 			return {"(" + args[0].sql + " " + name + " " + args[1].sql + ")", Combine(a, b, "arithmetic")};
+		}
+		if ((name == "%" || name == "mod") && args.size() == 2) {
+			// both truncate on signed integers; for a zero divisor DuckDB raises an error and MySQL gives NULL
+			int64_t divisor;
+			if (args[0].type != TypeClass::INTEGER || !ParseInteger(args[1].sql, divisor) || divisor == 0) {
+				Decline("a modulo that is not of a signed integer by a constant");
+			}
+			return {"(" + args[0].sql + " % " + args[1].sql + ")", TypeClass::INTEGER};
 		}
 		if (name == "-" && args.size() == 1 &&
 		    (args[0].type == TypeClass::INTEGER || args[0].type == TypeClass::DECIMAL ||

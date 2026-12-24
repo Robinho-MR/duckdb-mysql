@@ -149,10 +149,21 @@ SELECT i % 2 AS par, COUNT(*) FROM s.edge_tbl GROUP BY par HAVING par >= 0 ORDER
 0	5
 1	5
 
+# MySQL does not match an alias of a group key in HAVING to the group: it runs locally
+query II
+explain SELECT i % 2 AS par, COUNT(*) FROM s.edge_tbl GROUP BY par HAVING par >= 0 ORDER BY par
+----
+physical_plan	<REGEX>:.*Mysql Scan.*
+
 query II
 explain SELECT i % 2 AS par, COUNT(*) FROM s.edge_tbl GROUP BY par ORDER BY par
 ----
 physical_plan	<!REGEX>:.*GROUP_BY.*
+
+query II
+explain SELECT i % 2 AS par, COUNT(*) FROM s.edge_tbl GROUP BY par ORDER BY par
+----
+physical_plan	<!REGEX>:.*Mysql Scan.*
 
 # ---- USING / NATURAL joins put the coalesced column first in MySQL's * expansion ----
 statement ok
@@ -321,6 +332,28 @@ explain SELECT COUNT(*) FROM s.edge_tbl WHERE i > CAST('7.6' AS BIGINT)
 ----
 physical_plan	<!REGEX>:.*Mysql Scan.*
 
+# the folded cast at the BIGINT bound is pushed as its literal
+query I
+SELECT COUNT(*) FROM s.edge_tbl WHERE i < CAST('9223372036854775807' AS BIGINT)
+----
+10
+
+query II
+explain SELECT COUNT(*) FROM s.edge_tbl WHERE i < CAST('9223372036854775807' AS BIGINT)
+----
+physical_plan	<!REGEX>:.*Mysql Scan.*
+
+# an integer literal beyond BIGINT is not written: the query runs locally
+query I
+SELECT COUNT(*) FROM s.edge_tbl WHERE i < 9223372036854775808
+----
+10
+
+query II
+explain SELECT COUNT(*) FROM s.edge_tbl WHERE i < 9223372036854775808
+----
+physical_plan	<REGEX>:.*Mysql Scan.*
+
 # DuckDB ignores the time zone offset; MySQL would convert to the session time zone
 query I
 SELECT COUNT(*) FROM s.edge_tbl
@@ -356,6 +389,12 @@ query II
 explain SELECT i % 2 AS g, sum(i) FROM s.edge_tbl GROUP BY g HAVING sum(i) > 5
 ----
 physical_plan	<!REGEX>:.*Mysql Scan.*
+
+# a modulo by a column is not pushed: DuckDB raises an error for a zero divisor, MySQL gives NULL
+statement error
+SELECT COUNT(*) FROM s.edge_tbl WHERE i % neg = 0
+----
+<REGEX>:.*Division by zero.*
 
 # ---- ORDER BY with a non-integer literal is a binder error in DuckDB; MySQL ignores it ----
 statement error
